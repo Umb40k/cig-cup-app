@@ -23,9 +23,9 @@ from openpyxl.utils import get_column_letter
 # --------------------------------------------------------------------------
 
 API_BASE = "https://api.anticorruzione.it/apicig/1.0.0/getSmartCig/"
-RICHIESTA_TIMEOUT = 15
-PAUSA_TRA_RICHIESTE = 0.3
-MAX_TENTATIVI = 3
+RICHIESTA_TIMEOUT = 30
+PAUSA_TRA_RICHIESTE = 0.5
+MAX_TENTATIVI = 5
 
 COLONNE_RISULTATO = [
     "CIG",
@@ -124,16 +124,25 @@ st.markdown(
 
 
 def interroga_cig(cig: str) -> dict:
+    import random
+
     url = API_BASE + cig
     ultimo_errore = None
     for tentativo in range(1, MAX_TENTATIVI + 1):
         try:
             resp = requests.get(url, timeout=RICHIESTA_TIMEOUT)
+            # 5xx: errore lato server ANAC, spesso transitorio -> ha senso ritentare
+            if resp.status_code >= 500:
+                ultimo_errore = f"{resp.status_code} Server Error"
+                attesa = min(2 ** tentativo, 20) + random.uniform(0, 1)
+                time.sleep(attesa)
+                continue
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
             ultimo_errore = e
-            time.sleep(1 * tentativo)
+            attesa = min(2 ** tentativo, 20) + random.uniform(0, 1)
+            time.sleep(attesa)
     return {"errore": str(ultimo_errore)}
 
 
@@ -293,6 +302,34 @@ if file_caricato is not None:
                 time.sleep(PAUSA_TRA_RICHIESTE)
 
             barra_avanzamento.empty()
+            st.session_state["risultati"] = risultati
+
+        if "risultati" in st.session_state:
+            risultati = st.session_state["risultati"]
+            df_finale = pd.DataFrame(risultati, columns=COLONNE_RISULTATO)
+
+            righe_errore = df_finale[df_finale["Codice risposta"].str.startswith("ERRORE", na=False)]
+
+            if len(righe_errore) > 0:
+                st.warning(
+                    f"{len(righe_errore)} CIG hanno restituito un errore di rete "
+                    "(timeout o errore temporaneo del server ANAC). Puoi riprovare solo quelli."
+                )
+                if st.button("Riprova i CIG in errore"):
+                    barra_retry = st.progress(0, text="Nuovo tentativo in corso...")
+                    indici_da_riprovare = righe_errore.index.tolist()
+                    for j, idx in enumerate(indici_da_riprovare, start=1):
+                        cig = risultati[idx]["CIG"]
+                        risposta = interroga_cig(cig)
+                        risultati[idx] = estrai_dati(cig, risposta)
+                        barra_retry.progress(
+                            j / len(indici_da_riprovare),
+                            text=f"Nuovo tentativo {j} di {len(indici_da_riprovare)}: {cig}",
+                        )
+                        time.sleep(PAUSA_TRA_RICHIESTE)
+                    barra_retry.empty()
+                    st.session_state["risultati"] = risultati
+                    st.rerun()
 
             df_finale = pd.DataFrame(risultati, columns=COLONNE_RISULTATO)
 
