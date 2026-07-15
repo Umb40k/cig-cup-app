@@ -10,6 +10,7 @@ Avvio:
 
 import time
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
 import requests
@@ -23,9 +24,10 @@ from openpyxl.utils import get_column_letter
 # --------------------------------------------------------------------------
 
 API_BASE = "https://api.anticorruzione.it/apicig/1.0.0/getSmartCig/"
-RICHIESTA_TIMEOUT = 30
-PAUSA_TRA_RICHIESTE = 0.5
-MAX_TENTATIVI = 5
+RICHIESTA_TIMEOUT = 20
+PAUSA_TRA_RICHIESTE = 0.0
+MAX_TENTATIVI = 3
+MAX_WORKER_THREADS = 10  # chiamate all'API in parallelo
 
 COLONNE_RISULTATO = [
     "CIG",
@@ -134,14 +136,14 @@ def interroga_cig(cig: str) -> dict:
             # 5xx: errore lato server ANAC, spesso transitorio -> ha senso ritentare
             if resp.status_code >= 500:
                 ultimo_errore = f"{resp.status_code} Server Error"
-                attesa = min(2 ** tentativo, 20) + random.uniform(0, 1)
+                attesa = min(2 ** tentativo, 6) + random.uniform(0, 0.5)
                 time.sleep(attesa)
                 continue
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
             ultimo_errore = e
-            attesa = min(2 ** tentativo, 20) + random.uniform(0, 1)
+            attesa = min(2 ** tentativo, 6) + random.uniform(0, 0.5)
             time.sleep(attesa)
     return {"errore": str(ultimo_errore)}
 
@@ -265,7 +267,7 @@ with col_upload:
 with col_info:
     st.markdown("**Informazioni**")
     st.caption("Fonte dati: API pubblica ANAC — getSmartCig")
-    st.caption("Tempo stimato: circa 1 CIG ogni 0,5–1 secondo")
+    st.caption("Tempo stimato: elaborazione in parallelo, alcuni secondi ogni 10 CIG circa")
 
 if file_caricato is not None:
     try:
@@ -284,22 +286,30 @@ if file_caricato is not None:
         if avvia:
             barra_avanzamento = st.progress(0, text="Elaborazione in corso...")
             placeholder_tabella = st.empty()
-            risultati = []
+            risultati = [None] * len(cig_list)
+            completati = 0
 
-            for i, cig in enumerate(cig_list, start=1):
-                risposta = interroga_cig(cig)
-                riga = estrai_dati(cig, risposta)
-                risultati.append(riga)
+            with ThreadPoolExecutor(max_workers=min(MAX_WORKER_THREADS, len(cig_list))) as executor:
+                future_to_idx = {
+                    executor.submit(interroga_cig, cig): idx
+                    for idx, cig in enumerate(cig_list)
+                }
+                for future in as_completed(future_to_idx):
+                    idx = future_to_idx[future]
+                    cig = cig_list[idx]
+                    risposta = future.result()
+                    risultati[idx] = estrai_dati(cig, risposta)
 
-                barra_avanzamento.progress(
-                    i / len(cig_list),
-                    text=f"Elaborazione CIG {i} di {len(cig_list)}: {cig}",
-                )
+                    completati += 1
+                    barra_avanzamento.progress(
+                        completati / len(cig_list),
+                        text=f"CIG elaborati: {completati} di {len(cig_list)}",
+                    )
 
-                df_parziale = pd.DataFrame(risultati, columns=COLONNE_RISULTATO)
-                placeholder_tabella.dataframe(df_parziale, use_container_width=True, height=350)
-
-                time.sleep(PAUSA_TRA_RICHIESTE)
+                    df_parziale = pd.DataFrame(
+                        [r for r in risultati if r is not None], columns=COLONNE_RISULTATO
+                    )
+                    placeholder_tabella.dataframe(df_parziale, use_container_width=True, height=350)
 
             barra_avanzamento.empty()
             st.session_state["risultati"] = risultati
@@ -316,17 +326,27 @@ if file_caricato is not None:
                     "(timeout o errore temporaneo del server ANAC). Puoi riprovare solo quelli."
                 )
                 if st.button("Riprova i CIG in errore"):
-                    barra_retry = st.progress(0, text="Nuovo tentativo in corso...")
                     indici_da_riprovare = righe_errore.index.tolist()
-                    for j, idx in enumerate(indici_da_riprovare, start=1):
-                        cig = risultati[idx]["CIG"]
-                        risposta = interroga_cig(cig)
-                        risultati[idx] = estrai_dati(cig, risposta)
-                        barra_retry.progress(
-                            j / len(indici_da_riprovare),
-                            text=f"Nuovo tentativo {j} di {len(indici_da_riprovare)}: {cig}",
-                        )
-                        time.sleep(PAUSA_TRA_RICHIESTE)
+                    barra_retry = st.progress(0, text="Nuovo tentativo in corso...")
+                    completati_retry = 0
+
+                    with ThreadPoolExecutor(max_workers=min(MAX_WORKER_THREADS, len(indici_da_riprovare))) as executor:
+                        future_to_idx = {
+                            executor.submit(interroga_cig, risultati[idx]["CIG"]): idx
+                            for idx in indici_da_riprovare
+                        }
+                        for future in as_completed(future_to_idx):
+                            idx = future_to_idx[future]
+                            cig = risultati[idx]["CIG"]
+                            risposta = future.result()
+                            risultati[idx] = estrai_dati(cig, risposta)
+
+                            completati_retry += 1
+                            barra_retry.progress(
+                                completati_retry / len(indici_da_riprovare),
+                                text=f"Nuovo tentativo: {completati_retry} di {len(indici_da_riprovare)}",
+                            )
+
                     barra_retry.empty()
                     st.session_state["risultati"] = risultati
                     st.rerun()
