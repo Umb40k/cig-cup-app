@@ -243,6 +243,25 @@ def genera_excel_risultato(df: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
+def genera_template_excel() -> bytes:
+    """Genera un file Excel vuoto con la sola intestazione 'CIG', da usare
+    come modello per il caricamento."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "LISTA CIG"
+    cell = ws.cell(row=1, column=1, value="CIG")
+    cell.font = Font(bold=True, color="FFFFFF")
+    cell.fill = PatternFill(start_color="0B3D62", end_color="0B3D62", fill_type="solid")
+    cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.column_dimensions["A"].width = 20
+    # righe di esempio, facoltative, cancellabili dall'utente
+    ws.cell(row=2, column=1, value="95833026FC")
+    ws.cell(row=3, column=1, value="9456089380")
+    buffer = BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
 # --------------------------------------------------------------------------
 # Interfaccia
 # --------------------------------------------------------------------------
@@ -259,137 +278,161 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-col_upload, col_info = st.columns([2, 1])
+col_input, col_info = st.columns([2, 1])
 
-with col_upload:
-    file_caricato = st.file_uploader("Carica il file Excel con l'elenco CIG", type=["xlsx"])
+with col_input:
+    tab_testo, tab_file = st.tabs(["Incolla CIG", "Carica file Excel"])
+
+    cig_list = []
+
+    with tab_testo:
+        testo_cig = st.text_area(
+            "Inserisci uno o più CIG (uno per riga)",
+            height=140,
+            placeholder="95833026FC\n9456089380\n...",
+        )
+        if testo_cig.strip():
+            cig_list = [c.strip() for c in testo_cig.splitlines() if c.strip()]
+
+    with tab_file:
+        col_uploader, col_template = st.columns([3, 1])
+        with col_uploader:
+            file_caricato = st.file_uploader("File Excel con una colonna CIG", type=["xlsx"])
+        with col_template:
+            st.write("")
+            st.write("")
+            st.download_button(
+                label="Scarica template",
+                data=genera_template_excel(),
+                file_name="template_lista_cig.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+        if file_caricato is not None:
+            try:
+                cig_list = leggi_cig_da_excel(file_caricato)
+            except Exception as e:
+                st.error(f"Impossibile leggere il file: {e}")
 
 with col_info:
     st.markdown("**Informazioni**")
     st.caption("Fonte dati: API pubblica ANAC — getSmartCig")
     st.caption("Tempo stimato: elaborazione in parallelo, alcuni secondi ogni 10 CIG circa")
 
-if file_caricato is not None:
-    try:
-        cig_list = leggi_cig_da_excel(file_caricato)
-    except Exception as e:
-        st.error(f"Impossibile leggere il file: {e}")
-        cig_list = []
+cig_list = list(dict.fromkeys(cig_list))  # rimuove duplicati mantenendo l'ordine
 
-    if not cig_list:
-        st.warning("Nessun CIG trovato nel file caricato. Verifica che il file contenga una colonna con intestazione 'CIG'.")
-    else:
-        st.success(f"Trovati **{len(cig_list)}** CIG nel file.")
+if cig_list:
+    st.success(f"Trovati **{len(cig_list)}** CIG pronti per l'elaborazione.")
 
-        avvia = st.button("Avvia interrogazione", type="primary")
+    avvia = st.button("Avvia interrogazione", type="primary")
 
-        if avvia:
-            barra_avanzamento = st.progress(0, text="Elaborazione in corso...")
-            placeholder_tabella = st.empty()
-            risultati = [None] * len(cig_list)
-            completati = 0
+    if avvia:
+        barra_avanzamento = st.progress(0, text="Elaborazione in corso...")
+        placeholder_tabella = st.empty()
+        risultati = [None] * len(cig_list)
+        completati = 0
 
-            with ThreadPoolExecutor(max_workers=min(MAX_WORKER_THREADS, len(cig_list))) as executor:
-                future_to_idx = {
-                    executor.submit(interroga_cig, cig): idx
-                    for idx, cig in enumerate(cig_list)
-                }
-                for future in as_completed(future_to_idx):
-                    idx = future_to_idx[future]
-                    cig = cig_list[idx]
-                    risposta = future.result()
-                    risultati[idx] = estrai_dati(cig, risposta)
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKER_THREADS, len(cig_list))) as executor:
+            future_to_idx = {
+                executor.submit(interroga_cig, cig): idx
+                for idx, cig in enumerate(cig_list)
+            }
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                cig = cig_list[idx]
+                risposta = future.result()
+                risultati[idx] = estrai_dati(cig, risposta)
 
-                    completati += 1
-                    barra_avanzamento.progress(
-                        completati / len(cig_list),
-                        text=f"CIG elaborati: {completati} di {len(cig_list)}",
-                    )
-
-                    df_parziale = pd.DataFrame(
-                        [r for r in risultati if r is not None], columns=COLONNE_RISULTATO
-                    )
-                    placeholder_tabella.dataframe(df_parziale, use_container_width=True, height=350)
-
-            barra_avanzamento.empty()
-            st.session_state["risultati"] = risultati
-
-        if "risultati" in st.session_state:
-            risultati = st.session_state["risultati"]
-            df_finale = pd.DataFrame(risultati, columns=COLONNE_RISULTATO)
-
-            righe_errore = df_finale[df_finale["Codice risposta"].str.startswith("ERRORE", na=False)]
-
-            if len(righe_errore) > 0:
-                st.warning(
-                    f"{len(righe_errore)} CIG hanno restituito un errore di rete "
-                    "(timeout o errore temporaneo del server ANAC). Puoi riprovare solo quelli."
+                completati += 1
+                barra_avanzamento.progress(
+                    completati / len(cig_list),
+                    text=f"CIG elaborati: {completati} di {len(cig_list)}",
                 )
-                if st.button("Riprova i CIG in errore"):
-                    indici_da_riprovare = righe_errore.index.tolist()
-                    barra_retry = st.progress(0, text="Nuovo tentativo in corso...")
-                    completati_retry = 0
 
-                    with ThreadPoolExecutor(max_workers=min(MAX_WORKER_THREADS, len(indici_da_riprovare))) as executor:
-                        future_to_idx = {
-                            executor.submit(interroga_cig, risultati[idx]["CIG"]): idx
-                            for idx in indici_da_riprovare
-                        }
-                        for future in as_completed(future_to_idx):
-                            idx = future_to_idx[future]
-                            cig = risultati[idx]["CIG"]
-                            risposta = future.result()
-                            risultati[idx] = estrai_dati(cig, risposta)
-
-                            completati_retry += 1
-                            barra_retry.progress(
-                                completati_retry / len(indici_da_riprovare),
-                                text=f"Nuovo tentativo: {completati_retry} di {len(indici_da_riprovare)}",
-                            )
-
-                    barra_retry.empty()
-                    st.session_state["risultati"] = risultati
-                    st.rerun()
-
-            df_finale = pd.DataFrame(risultati, columns=COLONNE_RISULTATO)
-
-            totale = len(df_finale)
-            con_cup = int((df_finale["CUP"].str.strip() != "").sum())
-            senza_cup = totale - con_cup
-            con_errore = int(df_finale["Codice risposta"].str.startswith("ERRORE").sum())
-
-            st.markdown("### Riepilogo elaborazione")
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("CIG elaborati", totale)
-            m2.metric("Con CUP trovato", con_cup)
-            m3.metric("Senza CUP", senza_cup)
-            m4.metric("Errori di rete", con_errore)
-
-            st.markdown("### Risultati completi")
-            st.dataframe(df_finale, use_container_width=True, height=400)
-
-            excel_bytes = genera_excel_risultato(df_finale)
-            csv_bytes = df_finale.to_csv(index=False).encode("utf-8-sig")
-
-            col_dl1, col_dl2 = st.columns(2)
-            with col_dl1:
-                st.download_button(
-                    label="Scarica risultati (Excel)",
-                    data=excel_bytes,
-                    file_name="risultati_cup_cig.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
+                df_parziale = pd.DataFrame(
+                    [r for r in risultati if r is not None], columns=COLONNE_RISULTATO
                 )
-            with col_dl2:
-                st.download_button(
-                    label="Scarica risultati (CSV)",
-                    data=csv_bytes,
-                    file_name="risultati_cup_cig.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
+                placeholder_tabella.dataframe(df_parziale, use_container_width=True, height=350)
+
+        barra_avanzamento.empty()
+        st.session_state["risultati"] = risultati
+
+    if "risultati" in st.session_state:
+        risultati = st.session_state["risultati"]
+        df_finale = pd.DataFrame(risultati, columns=COLONNE_RISULTATO)
+
+        righe_errore = df_finale[df_finale["Codice risposta"].str.startswith("ERRORE", na=False)]
+
+        if len(righe_errore) > 0:
+            st.warning(
+                f"{len(righe_errore)} CIG hanno restituito un errore di rete "
+                "(timeout o errore temporaneo del server ANAC). Puoi riprovare solo quelli."
+            )
+            if st.button("Riprova i CIG in errore"):
+                indici_da_riprovare = righe_errore.index.tolist()
+                barra_retry = st.progress(0, text="Nuovo tentativo in corso...")
+                completati_retry = 0
+
+                with ThreadPoolExecutor(max_workers=min(MAX_WORKER_THREADS, len(indici_da_riprovare))) as executor:
+                    future_to_idx = {
+                        executor.submit(interroga_cig, risultati[idx]["CIG"]): idx
+                        for idx in indici_da_riprovare
+                    }
+                    for future in as_completed(future_to_idx):
+                        idx = future_to_idx[future]
+                        cig = risultati[idx]["CIG"]
+                        risposta = future.result()
+                        risultati[idx] = estrai_dati(cig, risposta)
+
+                        completati_retry += 1
+                        barra_retry.progress(
+                            completati_retry / len(indici_da_riprovare),
+                            text=f"Nuovo tentativo: {completati_retry} di {len(indici_da_riprovare)}",
+                        )
+
+                barra_retry.empty()
+                st.session_state["risultati"] = risultati
+                st.rerun()
+
+        df_finale = pd.DataFrame(risultati, columns=COLONNE_RISULTATO)
+
+        totale = len(df_finale)
+        con_cup = int((df_finale["CUP"].str.strip() != "").sum())
+        senza_cup = totale - con_cup
+        con_errore = int(df_finale["Codice risposta"].str.startswith("ERRORE").sum())
+
+        st.markdown("### Riepilogo elaborazione")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("CIG elaborati", totale)
+        m2.metric("Con CUP trovato", con_cup)
+        m3.metric("Senza CUP", senza_cup)
+        m4.metric("Errori di rete", con_errore)
+
+        st.markdown("### Risultati completi")
+        st.dataframe(df_finale, use_container_width=True, height=400)
+
+        excel_bytes = genera_excel_risultato(df_finale)
+        csv_bytes = df_finale.to_csv(index=False).encode("utf-8-sig")
+
+        col_dl1, col_dl2 = st.columns(2)
+        with col_dl1:
+            st.download_button(
+                label="Scarica risultati (Excel)",
+                data=excel_bytes,
+                file_name="risultati_cup_cig.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+        with col_dl2:
+            st.download_button(
+                label="Scarica risultati (CSV)",
+                data=csv_bytes,
+                file_name="risultati_cup_cig.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
 else:
-    st.info("Carica un file Excel per iniziare.")
+    st.info("Incolla uno o più CIG, oppure carica un file Excel, per iniziare.")
 
 st.markdown("---")
 st.caption(
